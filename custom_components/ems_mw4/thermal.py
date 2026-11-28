@@ -251,6 +251,8 @@ RESP_SKIP = [
     # 0.25.1: Referenz falsch durch Fühler-Regeln (13./14.11. nur Bad EG gültig, 18./19.11. eingefrorene Fühler)
     (datetime.fromisoformat("2026-11-12T23:00:00+00:00"), datetime.fromisoformat("2026-11-14T13:00:00+00:00")),
     (datetime.fromisoformat("2026-11-17T23:00:00+00:00"), datetime.fromisoformat("2026-11-19T19:40:00+00:00")),
+    # 0.25.5: Tausch Wohnzimmer, Flur, Bad OG, Schlafzimmer gegen SNZB-02D, Fühler gleichen sich an
+    (datetime.fromisoformat("2026-11-28T12:30:00+00:00"), datetime.fromisoformat("2026-11-28T16:00:00+00:00")),
 ]
 RESP_JUMP_K = 0.4  # mehr Änderung je Stunde schafft die Fußbodenheizung nicht: Lüften, Fühlersprung
 RESP_HALF_LIFE_D = 21.0  # neuere Daten zählen mehr (Abdichtung EG 13.11.2026, Dämmung Bad OG)
