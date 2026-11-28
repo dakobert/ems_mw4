@@ -42,7 +42,7 @@ DEFAULT_ROOM_SENSORS = [
 ]
 # Mindesträume (Roy 23.10.2026): Bad OG ist am Verteiler voll offen und bekommt am wenigsten Wärme.
 # Fällt es unter seinen Mindestwert, bestimmt es die Raumreferenz. Die anderen Räume drosselt Roy am Verteiler.
-MIN_ROOMS = {"sensor.temperatursensor_bad_og_temperature": 21.0}
+MIN_ROOMS = {"sensor.temperatursensor_bad_og_temperature": 20.7}  # Roy 28.11.2026: 20,7 statt 21, nicht tiefer
 # Abwesenheit (Roy 05.11.2026): Kein Raum soll unter away_room_c fallen – dann zählt der kälteste aller Räume.
 ABSENCE_ROOM_SENSORS = DEFAULT_ROOM_SENSORS + [
     "sensor.temperatursensor_bad_og_temperature",
