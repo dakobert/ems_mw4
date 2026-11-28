@@ -98,6 +98,8 @@ VALID_RANGE: dict[str, tuple[float, float]] = {
 
 # Spreizung Heizung (0.25.2, Roy 25.11.2026): Vorlauf − Rücklauf der Wärmepumpe im Heizbetrieb. Soll am Gerät 5 K;
 # dauerhaft deutlich mehr heißt zu wenig Durchfluss (Schlamm, zugedrehte Kreise, Luft).
+APPLIANCE_RUN_H = 2.0  # Laufzeit Spül-/Waschmaschine für das günstigste Startfenster
+APPLIANCE_EXPORT_KW = 0.5  # Plan speist mindestens so viel ein: Gerät läuft mit PV-Überschuss
 SPREAD_ALARM_K = 8.0
 SPREAD_MIN_VALUES = 8  # Messpunkte (15 min) mit laufendem Verdichter in 24 h
 SPREAD_MAX_FLOW_C = 45.0  # darüber lädt sie Warmwasser
@@ -118,6 +120,9 @@ SOURCES: tuple[Source, ...] = (
     Source("flow_target", "Vorlauf Soll", "sensor.stiebel_eltron_isg_target_temperature_hk_1", "°C", "temperature", debounce=True, precision=1),
     Source("sg_ready", "SG-Ready-Zustand", "sensor.stiebel_eltron_isg_sg_ready_state", debounce=True, precision=0),
     Source("compressor", "Verdichter", "binary_sensor.stiebel_eltron_isg_compressor", debounce=True, precision=0),
+    # Haushaltsgeräte (0.25.4, Roy 28.11.2026): nur gemessen, nicht gesteuert
+    Source("washer_power", "Waschmaschine Leistung", "sensor.shellyplusplugs_e86beae7d958_switch_0_power", "W", "power", precision=0),
+    Source("dishwasher_power", "Spülmaschine Leistung", "sensor.spulmaschine_leistung", "W", "power", precision=0),
     Source("wallbox_power", "Wallbox Leistung", "sensor.go_echarger_216292_nrg_12", "W", "power", precision=0),
     Source("car_connected", "Auto angesteckt", "binary_sensor.go_echarger_216292_car", precision=0),
     Source("car_soc", "Auto Ladestand", "sensor.ix1_xdrive30_battery_hv_state_of_charge", "%", "battery", precision=0),

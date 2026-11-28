@@ -26,6 +26,7 @@ async def async_setup_entry(
     entities.append(EmsSamplesSensor(coordinator, entry))
     entities.append(EmsSpreadSensor(coordinator, entry))
     entities.append(EmsPriceShiftSensor(coordinator, entry))
+    entities.append(EmsApplianceWindowSensor(coordinator, entry))
     entities.extend(plan_entities(coordinator, entry))
     async_add_entities(entities)
 
@@ -382,6 +383,40 @@ class EmsPriceShiftSensor(EmsBaseSensor):
     def extra_state_attributes(self) -> dict[str, Any]:
         price = self.coordinator.proactive.get("preis") or {}
         return {"grund": price.get("grund"), "spanne_ct": price.get("spanne_ct")}
+
+
+class EmsApplianceWindowSensor(EmsPlanBase):
+    """Günstigster Start für Spül- oder Waschmaschine in den nächsten 24 h (0.25.4, nur Empfehlung)."""
+
+    _attr_device_class = "timestamp"
+    _attr_icon = "mdi:dishwasher"
+
+    def __init__(self, coordinator: EmsCoordinator, entry: EmsConfigEntry) -> None:
+        super().__init__(coordinator, entry, "appliance_window", "Geräte günstigster Start")
+
+    def _window(self) -> dict[str, Any] | None:
+        from .const import APPLIANCE_EXPORT_KW, APPLIANCE_RUN_H
+        from .forecast import appliance_window
+        i = self.coordinator.plan_index()
+        plan = self.coordinator.plan
+        if i is None or not plan:
+            return None
+        return appliance_window(plan["slots"], plan["price_ct"], plan["grid_kw"], i,
+                                self.coordinator.params.feed_in_ct, APPLIANCE_RUN_H, export_kw=APPLIANCE_EXPORT_KW)
+
+    @property
+    def native_value(self) -> datetime | None:
+        w = self._window()
+        return None if w is None else w["start"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        w = self._window() or {}
+        d = self.coordinator.data or {}
+        return {"mittel_ct": w.get("mittel_ct"), "jetzt_ct": w.get("jetzt_ct"),
+                "ersparnis_ct_kwh": w.get("ersparnis_ct_kwh"), "pv_ueberschuss": w.get("pv_ueberschuss"),
+                "laufzeit_h": 2.0, "spuelmaschine_w": d.get("dishwasher_power"),
+                "waschmaschine_w": d.get("washer_power")}
 
 
 class EmsHeatModelSensor(EmsPlanBase):

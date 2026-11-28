@@ -847,3 +847,20 @@ def test_heating_spread() -> None:
     high = [s(i * 0.5, 36.0, 26.5) for i in range(10)]
     assert th.heating_spread(high, now)["zu_hoch"] is True
     assert th.heating_spread(rows[:5], now)["median_k"] is None  # zu wenig Messpunkte
+
+
+def test_appliance_window() -> None:
+    """0.25.4: günstigstes 2-h-Fenster, PV-Überschuss zählt mit der Einspeisevergütung."""
+    from datetime import datetime, timedelta, timezone
+    from custom_components.ems_mw4.forecast import appliance_window
+
+    t0 = datetime(2026, 11, 28, 22, 0, tzinfo=timezone.utc)
+    slots = [t0 + timedelta(minutes=15 * i) for i in range(96)]
+    prices = [55.0] * 8 + [45.0] * 24 + [60.0] * 64
+    grid = [1.0] * 96
+    w = appliance_window(slots, prices, grid, 0, 6.9, 2.0)
+    assert w["start"] == slots[8] and w["mittel_ct"] == 45.0 and w["ersparnis_ct_kwh"] == 10.0
+    grid2 = [1.0] * 60 + [-2.0] * 8 + [1.0] * 28
+    w2 = appliance_window(slots, prices, grid2, 0, 6.9, 2.0)
+    assert w2["start"] == slots[60] and w2["pv_ueberschuss"] is True
+    assert appliance_window(slots[:4], prices[:4], grid[:4], 0, 6.9, 2.0) is None

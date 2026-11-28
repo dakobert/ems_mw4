@@ -135,3 +135,33 @@ def quantile(values: list[float], q: float) -> float | None:
         return None
     index = min(len(data) - 1, max(0, int(q * (len(data) - 1) + 0.5)))
     return data[index]
+
+
+def appliance_window(
+    slots: list, price_ct: list, grid_kw: list, start_index: int, feed_in_ct: float,
+    run_h: float, horizon_h: float = 24.0, export_kw: float = 0.5,
+) -> dict | None:
+    """Günstigstes Startfenster für ein Haushaltsgerät (0.25.4).
+
+    Kosten je Viertelstunde: Strompreis, oder die Einspeisevergütung, wenn der Plan dort einspeist (PV-Überschuss).
+    Vergleicht mit einem Start jetzt. Nur bekannte Preise des Plans, ab dem laufenden Slot.
+    """
+    n = max(1, int(round(run_h * 4)))
+    end = min(len(slots), start_index + int(horizon_h * 4))
+    cost = []
+    for i in range(start_index, end):
+        p = price_ct[i]
+        if p is None:
+            break
+        cost.append(feed_in_ct if (grid_kw[i] or 0.0) <= -export_kw else p)
+    if len(cost) < n:
+        return None
+    sums = [sum(cost[k:k + n]) / n for k in range(len(cost) - n + 1)]
+    best = min(range(len(sums)), key=lambda k: (round(sums[k], 2), k))
+    return {
+        "start": slots[start_index + best],
+        "mittel_ct": round(sums[best], 1),
+        "jetzt_ct": round(sums[0], 1),
+        "ersparnis_ct_kwh": round(sums[0] - sums[best], 1),
+        "pv_ueberschuss": cost[best:best + n].count(feed_in_ct) * 2 >= n,
+    }
