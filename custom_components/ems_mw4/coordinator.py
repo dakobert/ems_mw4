@@ -70,7 +70,10 @@ from . import accuracy as acc  # noqa: E402
 from .const import ACCURACY_STORE_KEY, SLOT_H  # noqa: E402
 from .const import (  # noqa: E402
     CONF_ROUTE_DISTANCE, CONF_ROUTE_DURATION, CONF_TRIP_CALENDAR, ROUTE_MAX_AGE_DAYS, ROUTE_STORE_KEY,
+    GEOCODE_MIN_SCORE, GEOCODE_RETRY_DAYS, GEOCODE_URL,
+    PRICECAST_EVERY_S, PRICECAST_PARAMS, PRICECAST_STORE_KEY, PRICECAST_URL,
 )
+from . import pricecast as pc  # noqa: E402
 
 ACTION_SNOOZE = "EMS_MW4_SPAETER"
 ACTION_SKIP = "EMS_MW4_HEUTE_NICHT"
@@ -144,6 +147,8 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         self._route_store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, ROUTE_STORE_KEY)
         self.routes: dict[str, dict[str, Any]] = {}
+        self.places: dict[str, dict[str, Any]] = {}  # Ortstext -> {"c": "Breite,Länge" oder None, "t": Abfragezeit}
+        self.geocode_failed: list[str] = []
         self._routes_loaded = False
         self.trip_destination: str | None = None
         self.trips: list[dict[str, Any]] = []
@@ -194,6 +199,13 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Plangenauigkeit: nur Auswertung
         self._accuracy_store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, ACCURACY_STORE_KEY)
         self.accuracy: dict[str, Any] = acc.new_state()
+        # Preisprognose über die Tibber-Preise hinaus: nur Anzeige und Schattenrechnung
+        self._pricecast_store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, PRICECAST_STORE_KEY)
+        self._pricecast_loaded = False
+        self._pricecast_at: datetime | None = None
+        self.pricecast_log: dict[str, dict[str, float]] = {}
+        self.pricecast_errors: list[list[Any]] = []
+        self.pricecast: dict[str, Any] = {"status": "noch nicht abgerufen"}
 
     def entity_for(self, key: str) -> str:
         """Quell-Entität für einen Schlüssel: Einstellung oder Vorgabe."""
@@ -572,6 +584,11 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
         known = await ems_data.async_fetch_prices(self.hass, midnight - timedelta(days=1), 4)
         prices, estimated = fc.price_series(slots, known, self._price_history(now))
+        try:
+            await self._async_pricecast(now, known)
+        except Exception:  # noqa: BLE001 - reine Auswertung, darf den Plan nie verhindern
+            _LOGGER.exception("Preisprognose fehlgeschlagen")
+            self.pricecast["status"] = "Fehler in der Auswertung"
         if any(p is None for p in prices):
             self.plan_status = "keine Preise, letzter Plan gilt weiter"
             return
@@ -625,6 +642,47 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.plan, self.plan_time = plan, now
         self._record_forecast(now, plan)
         self.plan_status = "ok" if not any(estimated[:96]) else "ok, Preise teils geschätzt"
+
+    async def _async_pricecast(self, now: datetime, known: dict[datetime, float]) -> None:
+        """Preisprognose stündlich holen, an Tibber ausrichten, Treffsicherheit messen, Vorladen schattenrechnen."""
+        if not self._pricecast_loaded:
+            stored = await self._pricecast_store.async_load() or {}
+            self.pricecast_log, self.pricecast_errors = stored.get("log", {}), stored.get("fehler", [])
+            self._pricecast_loaded = True
+        actual = pc.hourly(known)
+        pc.evaluate(self.pricecast_log, self.pricecast_errors, actual, now)
+        accuracy = pc.accuracy(self.pricecast_errors)
+        if self._pricecast_at is None or (now - self._pricecast_at).total_seconds() >= PRICECAST_EVERY_S:
+            body = await ems_data.async_fetch_price_forecast(self.hass, PRICECAST_URL, PRICECAST_PARAMS)
+            forecast, known_until = pc.parse(body)
+            if forecast:
+                self._pricecast_at = now
+                shift = pc.offset(forecast, actual)
+                fut = pc.future(forecast, actual, shift, now)
+                pc.record(self.pricecast_log, fut, now)
+                self.pricecast = {
+                    "status": "ok", "abgerufen": now.isoformat(), "korrektur_ct": shift,
+                    "boerse_bekannt_bis": known_until.isoformat() if known_until else None,
+                    "prognose": {h.isoformat(): v for h, v in fut.items()},
+                }
+            else:
+                self.pricecast["status"] = "Prognosedienst nicht erreichbar"
+        fut = {datetime.fromisoformat(k): v for k, v in (self.pricecast.get("prognose") or {}).items()}
+        fut = {h: v for h, v in fut.items() if h >= now - timedelta(hours=1) and h not in actual}
+        self.pricecast["treffsicherheit"] = accuracy
+        trip = None
+        if self.later_trips:
+            # nur was über den aktuellen Ladestand oberhalb der Grundreserve hinaus fehlt (alle späteren Fahrten)
+            soc = self._car_soc_for_plan(now)
+            spare = max(0.0, ((soc or 0.0) - self.params.car_reserve_soc) / 100.0 * self.params.car_kwh)
+            need = sum(t["kwh"] for t in [*(self.plan or {}).get("trips", []), *self.later_trips]) - spare
+            trip = {**self.later_trips[0], "kwh": round(max(0.0, need), 1)}
+        self.pricecast["vorladen_schatten"] = pc.precharge_hint(
+            trip,
+            {h: v for h, v in actual.items() if h >= now - timedelta(hours=1)}, fut, accuracy, now,
+            self.params.car_kw)
+        self._pricecast_store.async_delay_save(
+            lambda: {"log": self.pricecast_log, "fehler": self.pricecast_errors}, 30)
 
     def _price_history(self, now: datetime) -> list[tuple[datetime, float]]:
         """Preise der letzten 14 Tage aus den Messpunkten, für die Schätzung unbekannter Tage."""
@@ -711,7 +769,8 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_trips(self, now: datetime, slots: list[datetime]) -> list[dict[str, Any]]:
         """Termine mit Adresse lesen, fehlende Strecken abfragen (höchstens zwei je Lauf), Fahrten berechnen."""
         if not self._routes_loaded:
-            self.routes = (await self._route_store.async_load() or {}).get("routes", {})
+            stored = await self._route_store.async_load() or {}
+            self.routes, self.places = stored.get("routes", {}), stored.get("orte", {})
             self._routes_loaded = True
         if self.hass.states.get(CONF_TRIP_CALENDAR) is None or not self.hass.services.has_service("calendar", "get_events"):
             self.trips, self.ongoing_trips, self.no_car_trips = [], [], []
@@ -727,6 +786,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             events = (response or {}).get(CONF_TRIP_CALENDAR, {}).get("events", [])
         self.trip_shapes = [e["shape"] for e in events if e.get("shape") and e["shape"].get("felder")][:6]
+        await self._async_fill_coords(events, now)
         self.absence = tr.absence(events, now, self.params)
         visits = tr.parse_events(events, now, self.params)
         self.no_car_trips = tr.no_car_visits(visits)
@@ -741,7 +801,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 new = await self._async_route(trip.get("coords"), now)
                 if new is not None:
                     self.routes[trip["address"]] = new
-                    self._route_store.async_delay_save(lambda: {"routes": self.routes}, 5)
+                    self._save_routes()
         from dataclasses import replace
 
         self.car_consumption, self.car_consumption_km = tr.learn_consumption(
@@ -754,9 +814,72 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         missing = len({t["address"] for t in found if t["address"] not in self.routes})
         self.trip_status = (
             f"{len(found)} Termine mit Adresse" + (f", {missing} ohne Strecke" if missing else "")
-            + (f", {len(self.no_car_trips)} ohne Auto" if self.no_car_trips else "") + f" ({source})"
+            + (f", {len(self.no_car_trips)} ohne Auto" if self.no_car_trips else "")
+            + (f", {len(self.geocode_failed)} Ort nicht gefunden" if self.geocode_failed else "") + f" ({source})"
         )
         return self.trips
+
+    def _save_routes(self) -> None:
+        self._route_store.async_delay_save(lambda: {"routes": self.routes, "orte": self.places}, 5)
+
+    async def _async_fill_coords(self, events: list[dict[str, Any]], now: datetime) -> None:
+        """Termine ohne Koordinaten über die HERE-Adresssuche verorten (Roy 30.11.2026).
+
+        Microsoft liefert beim Ortsvorschlag vom iPhone oft nur den Text. Ergebnis je Ortstext gespeichert,
+        höchstens zwei neue Abfragen je Lauf, nicht gefundene Orte erst nach 7 Tagen erneut.
+        """
+        lookups, failed = 0, []
+        for event in events:
+            if event.get("coords"):
+                continue
+            query = tr.geocode_query(event.get("location"))
+            if query is None:
+                continue
+            known = self.places.get(query)
+            stale = known is not None and known.get("c") is None and (
+                now - datetime.fromisoformat(known["t"]) > timedelta(days=GEOCODE_RETRY_DAYS))
+            if (known is None or stale) and lookups < 2:
+                lookups += 1
+                coords = await self._async_geocode(query)
+                if coords is not False:  # False: Dienst nicht erreichbar, nicht merken
+                    known = self.places[query] = {"c": coords, "t": now.isoformat()}
+                    self._save_routes()
+            if known and known.get("c"):
+                event["coords"] = known["c"]
+            elif known is not None:
+                failed.append(event.get("location") or query)
+        self.geocode_failed = sorted(set(failed))
+
+    async def _async_geocode(self, query: str) -> str | None | bool:
+        """Koordinaten zu einem Ortstext. None: nicht gefunden, False: Abfrage nicht möglich."""
+        key = next((e.data.get("api_key") for e in self.hass.config_entries.async_entries("here_travel_time")
+                    if e.data.get("api_key")), None)
+        if not key:
+            return False
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        params = {
+            "q": query, "in": "countryCode:DEU", "limit": "1", "lang": "de-DE", "apiKey": key,
+            "at": f"{self.hass.config.latitude},{self.hass.config.longitude}",
+        }
+        try:
+            async with async_get_clientsession(self.hass).get(GEOCODE_URL, params=params, timeout=15) as resp:
+                if resp.status != 200:
+                    _LOGGER.warning("Adresssuche für Fahrten: HTTP %s", resp.status)
+                    return False
+                body = await resp.json()
+        except Exception as err:  # noqa: BLE001 - Netzfehler: später erneut
+            _LOGGER.warning("Adresssuche für Fahrten nicht erreichbar: %s", err)
+            return False
+        items = body.get("items") or []
+        if not items:
+            return None
+        item = items[0]
+        score = (item.get("scoring") or {}).get("queryScore", 1.0)
+        pos = item.get("position") or {}
+        if score < GEOCODE_MIN_SCORE or not isinstance(pos.get("lat"), (int, float)):
+            return None
+        return f"{pos['lat']},{pos['lng']}"
 
     async def _async_events_direct(self, now: datetime) -> list[dict[str, Any]] | None:
         """Termine samt voller Adresse aus der laufenden Kalender-Integration holen. None, wenn das nicht geht.

@@ -20,6 +20,27 @@ def is_address(location: str | None) -> bool:
     return bool(location and _PLZ.search(location))
 
 
+# Online-Termine haben im Ortsfeld „online“, einen Link oder den Namen des Konferenzdienstes (Roy: keine Fahrt)
+_ONLINE_RE = re.compile(r"online|https?://|www\.|teams|zoom|webex|bigbluebutton|meet\.", re.IGNORECASE)
+
+
+def geocode_query(location: str | None) -> str | None:
+    """Ortstext für die Adresssuche, wenn Microsoft keine Koordinaten liefert (Roy 30.11.2026).
+
+    Der Ortsvorschlag vom iPhone kommt nach der Synchronisierung nur als Text an, etwa
+    „IHK Osnabrück … (Neuer Graben 38, , Osnabrück  NI)“. Steht in Klammern eine Anschrift mit
+    Hausnummer, wird nur sie gesucht. None bei leerem Feld und Online-Terminen.
+    """
+    text = " ".join((location or "").split())
+    if len(text) < 3 or _ONLINE_RE.search(text):
+        return None
+    inner = re.search(r"\(([^()]*\d[^()]*)\)\s*$", text)
+    if inner:
+        text = inner.group(1)
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    return ", ".join(parts) or None
+
+
 # „#übernachtung“, „#übernachten“, „#uebernacht…“ usw. (Roy 20.11.2026: „#übernachten“ wurde nicht erkannt)
 _OVERNIGHT_RE = re.compile(r"#(?:ü|ue|&uuml;|&#252;)bernacht")
 
@@ -101,6 +122,15 @@ def parse_events(events: list[dict[str, Any]], now: datetime, p: Params | None =
             })
             day += timedelta(days=1)
     visits.sort(key=lambda v: v["start"])
+    # Doppelte Einträge (gleicher Ort, gleiche Zeit, z. B. überlappende Mehrtagestermine) zählen nur einmal
+    seen: set[tuple[Any, Any, Any]] = set()
+    unique = []
+    for v in visits:
+        key = (v["start"], v["end"], v["coords"] or v["address"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(v)
+    visits = unique
     # Übernachtung verbindet Termine an aufeinanderfolgenden Tagen zu einer Reise: „#ohneauto“ an einem gilt für alle
     changed = True
     while changed:

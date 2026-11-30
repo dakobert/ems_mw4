@@ -308,6 +308,16 @@ CONF_ROUTE_DISTANCE = "sensor.here_travel_time_entfernung"
 CONF_ROUTE_DURATION = "sensor.here_travel_time_dauer"
 ROUTE_STORE_KEY = f"{DOMAIN}.strecken"
 ROUTE_MAX_AGE_DAYS = 30
+# Adresssuche für Termine ohne Koordinaten (Roy 30.11.2026): HERE-Schlüssel der Fahrzeit-Integration
+GEOCODE_URL = "https://geocode.search.hereapi.com/v1/geocode"
+GEOCODE_MIN_SCORE = 0.6
+GEOCODE_RETRY_DAYS = 7
+# Preisprognose über Tibber hinaus (Roy 30.11.2026): erst Anzeige und Schattenrechnung, keine Steuerung
+PRICECAST_URL = "https://epexpredictor.batzill.com/prices"
+PRICECAST_PARAMS = {"region": "DE", "unit": "CT_PER_KWH", "hourly": "true", "hours": "120",
+                    "surcharge": "17.66", "taxPercent": "19"}  # feste Aufschläge netto laut Tibber-Rechnung
+PRICECAST_EVERY_S = 3600
+PRICECAST_STORE_KEY = f"{DOMAIN}.preisprognose"
 CURVE_WRITE_GAP_S = 72 * 3600
 BLOCK_LOG_STORE_KEY = f"{DOMAIN}.sperren"
 NOTIFY_SERVICE = "mobile_app_iphone_von_roy"

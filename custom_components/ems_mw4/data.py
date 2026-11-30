@@ -39,6 +39,21 @@ async def async_fetch_prices(hass: HomeAssistant, start: datetime, days: int = 3
     return out
 
 
+async def async_fetch_price_forecast(hass: HomeAssistant, url: str, params: dict[str, Any]) -> Any:
+    """Preisprognose (EPEX Predictor) als JSON. None bei Fehler."""
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    try:
+        async with async_get_clientsession(hass).get(url, params=params, timeout=30) as resp:
+            if resp.status != 200:
+                _LOGGER.warning("Preisprognose: HTTP %s", resp.status)
+                return None
+            return await resp.json()
+    except Exception as err:  # noqa: BLE001 - fremder Dienst, jeder Fehler heißt: keine Prognose
+        _LOGGER.warning("Preisprognose nicht abrufbar: %s", err)
+        return None
+
+
 async def async_fetch_temperatures(hass: HomeAssistant, entity_id: str) -> dict[datetime, float]:
     """Stündliche Temperaturprognose. Schlüssel: Stundenbeginn."""
     try:

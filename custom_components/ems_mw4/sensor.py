@@ -146,6 +146,7 @@ def plan_entities(coordinator: EmsCoordinator, entry: EmsConfigEntry) -> list[Se
         EmsTripDestinationSensor(coordinator, entry),
         EmsTripSensor(coordinator, entry),
         EmsAccuracySensor(coordinator, entry),
+        EmsPricecastSensor(coordinator, entry),
     ]
 
 
@@ -561,7 +562,11 @@ class EmsTripSensor(EmsPlanBase):
     @property
     def native_value(self) -> datetime | None:
         trips = (self.coordinator.plan or {}).get("trips") or []
-        return datetime.fromisoformat(trips[0]["abfahrt"]) if trips else None
+        if trips:
+            return datetime.fromisoformat(trips[0]["abfahrt"])
+        # Roy 30.11.2026: auch Fahrten nach dem 48-h-Planfenster anzeigen (bis 7 Tage)
+        later = self.coordinator.later_trips
+        return datetime.fromisoformat(later[0]["abfahrt"]) if later else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -572,6 +577,7 @@ class EmsTripSensor(EmsPlanBase):
             "bekannte_strecken": len(self.coordinator.routes),
             "spaetere_fahrten": self.coordinator.later_trips,
             "ohne_auto": self.coordinator.no_car_trips,
+            "ort_nicht_gefunden": self.coordinator.geocode_failed,
             "bedarf_7_tage_kwh": round(
                 sum(t["kwh"] for t in trips) + sum(t["kwh"] for t in self.coordinator.later_trips), 1
             ),
@@ -579,6 +585,38 @@ class EmsTripSensor(EmsPlanBase):
             "verbrauch_kwh_100km": self.coordinator.car_consumption,
             "verbrauch_basis_km": self.coordinator.car_consumption_km,
         }
+
+
+class EmsPricecastSensor(EmsPlanBase):
+    """Preisprognose über die Tibber-Preise hinaus (bis 5 Tage). Zustand: Mittel der Prognose in ct/kWh."""
+
+    _attr_native_unit_of_measurement = "ct/kWh"
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:chart-timeline-variant-shimmer"
+
+    def __init__(self, coordinator: EmsCoordinator, entry: EmsConfigEntry) -> None:
+        super().__init__(coordinator, entry, "preisprognose", "Preisprognose")
+
+    @property
+    def native_value(self) -> float | None:
+        values = list((self.coordinator.pricecast.get("prognose") or {}).values())
+        return round(sum(values) / len(values), 1) if values else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        info = dict(self.coordinator.pricecast)
+        fut = info.pop("prognose", None) or {}
+        days: dict[str, list[float]] = {}
+        for key, value in fut.items():
+            day = dt_util.as_local(datetime.fromisoformat(key)).date().isoformat()
+            days.setdefault(day, []).append(value)
+        info["tage"] = {
+            d: {"mittel_ct": round(sum(v) / len(v), 1), "min_ct": min(v), "max_ct": max(v), "stunden": len(v)}
+            for d, v in days.items()
+        }
+        info["stunden"] = [[k, v] for k, v in fut.items()]
+        info["quelle"] = "EPEX Predictor (Wind, Sonne, Temperatur, Last), an Tibber ausgerichtet"
+        return info
 
 
 class EmsAccuracySensor(EmsPlanBase):
