@@ -274,6 +274,7 @@ def _shift(heat: list[float], modes: list[str], start: int, end: int, mode: str,
 def plan_heating(
     slots: list[datetime], prices: list[float], temps: list[float | None], heat_kw: list[float],
     room_temp: float | None, quiet: tuple[int, int] | None, p: Params,
+    keep: list[tuple[datetime, datetime]] | None = None,
 ) -> tuple[list[float], list[str], list[dict[str, Any]]]:
     """Sperren in Preisspitzen und einmaliges Ruhefenster. Vor jeder Sperre wird vorgeheizt.
 
@@ -294,6 +295,21 @@ def plan_heating(
     max_len = max(1, round(p.heat_block_max_h / SLOT_H))
     gap = round(p.heat_block_gap_h / SLOT_H)
     pre_len = max(1, round(p.heat_preheat_h / SLOT_H))
+    # Zugesagte Sperren (Vorheizen läuft schon oder Sperre läuft) bleiben stehen. Ohne das rückt eine
+    # Sperre bei jeder Neuplanung nach hinten, weil neue Sperren erst nach der Vorheizzeit beginnen dürfen.
+    for k_start, k_end in keep or []:
+        start = next((i for i, t in enumerate(slots) if t >= k_start), None)
+        end = next((i for i, t in enumerate(slots) if t >= k_end), n)
+        if start is None and slots and slots[0] < k_end:
+            start = 0
+        if start is None or end <= start or any(m != "normal" for m in modes[start:end]):
+            continue
+        if not _shift(heat, modes, start, end, "sperre", p):
+            for i in range(start, end):  # läuft schon, Vorheizen ist erledigt
+                heat[i], modes[i] = 0.0, "sperre"
+        blocks.append({"start_index": start, "end_index": end, "start": k_start.isoformat(timespec="minutes"),
+                       "ende": slots[end - 1].isoformat(timespec="minutes"), "preisvorteil_ct": None,
+                       "ersparnis_ct": None, "zugesagt": True})
     frost_after = round(p.heat_block_frost_after_h / SLOT_H)
     for _ in range(8):
         best: tuple[float, int, int, float] | None = None
@@ -340,12 +356,13 @@ def build_plan(
     car_connected: bool, car_soc: float | None, price_history: list[float], p: Params,
     temps: list[float | None] | None = None, room_temp: float | None = None,
     quiet: tuple[int, int] | None = None, trips: list[dict[str, Any]] | None = None,
+    keep_blocks: list[tuple[datetime, datetime]] | None = None,
 ) -> dict[str, Any]:
     """Gesamtplan für Heizung (Sperren, Ruhefenster), Warmwasser, Auto und Speicher."""
     n = len(slots)
     heat_forecast = list(heat_kw)
     heat_kw, heat_mode, heat_blocks = plan_heating(
-        slots, prices, temps if temps is not None else [None] * n, heat_kw, room_temp, quiet, p
+        slots, prices, temps if temps is not None else [None] * n, heat_kw, room_temp, quiet, p, keep_blocks
     )
     # PV vorsichtig ansetzen (Roy 25.10.): lieber günstig zukaufen als später teuer nachkaufen
     pv_plan = [v * p.pv_plan_pct / 100.0 for v in pv_kw]

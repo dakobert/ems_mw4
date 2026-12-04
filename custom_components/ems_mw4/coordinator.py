@@ -626,7 +626,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             build_plan, slots, prices, estimated, pv, base, heat, soc, self.data.get("dhw_temp"),
             self.data.get("car_connected") == 1.0, car_soc, history,
             self._car_params(self._eff(await self._dhw_params(now))),
-            temps, self.data.get(KEY_ROOM_TEMP), self.quiet_slots(slots), trips,
+            temps, self.data.get(KEY_ROOM_TEMP), self.quiet_slots(slots), trips, self._committed_blocks(now),
         )
         plan["temp_c"] = temps
         if isinstance(plan.get("car"), dict):
@@ -1470,6 +1470,28 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.switches[SWITCH_QUIET] = False
             self._quiet_seen = False
             self.config_entry.async_create_background_task(self.hass, self.async_replan(), "ems_mw4_ruhe_ende")
+
+    def _committed_blocks(self, now: datetime) -> list[tuple[datetime, datetime]]:
+        """Sperren des bisherigen Plans, deren Vorheizen begonnen hat oder die laufen."""
+        out = []
+        if not self.params.heat_block_enabled:
+            return out
+        for b in (self.plan or {}).get("heat_blocks", []):
+            start = dt_util.parse_datetime(b.get("start") or "")
+            last = dt_util.parse_datetime(b.get("ende") or "")
+            if start is None or last is None:
+                continue
+            end = last + timedelta(minutes=15)
+            aborted = any(
+                "abgebrochen" in (e.get("abbruch") or "")
+                and start <= (dt_util.parse_datetime(e.get("start") or "") or start - timedelta(days=1)) < end
+                for e in self.block_log[-10:]
+            )
+            if aborted:
+                continue  # zu kalt abgebrochen: nicht wieder aufnehmen
+            if end > now and start - timedelta(hours=self.params.heat_preheat_h) <= now:
+                out.append((start, end))
+        return out
 
     def _block_data(self) -> dict[str, Any]:
         return {"log": self.block_log, "opmode_restore": self._opmode_restore}

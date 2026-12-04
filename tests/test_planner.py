@@ -864,3 +864,23 @@ def test_appliance_window() -> None:
     w2 = appliance_window(slots, prices, grid2, 0, 6.9, 2.0)
     assert w2["start"] == slots[60] and w2["pv_ueberschuss"] is True
     assert appliance_window(slots[:4], prices[:4], grid[:4], 0, 6.9, 2.0) is None
+
+
+def test_committed_block_stays_when_near() -> None:
+    """0.26.1: Eine zugesagte Sperre rückt bei Neuplanung nicht mehr nach hinten."""
+    from datetime import timedelta as _td
+    from custom_components.ems_mw4.planner import plan_heating
+    from custom_components.ems_mw4.const import Params as _P
+    t0 = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+    slots = [t0 + _td(minutes=15 * i) for i in range(96)]
+    prices = [50.0] * 96
+    p = _P(heat_block_enabled=True)
+    # Sperre läuft schon seit 30 min (Start vor dem ersten Slot), Ende in 45 min
+    heat, modes, blocks = plan_heating(slots, prices, [5.0] * 96, [1.0] * 96, 21.2, None, p,
+                                       keep=[(t0 - _td(minutes=30), t0 + _td(minutes=45))])
+    assert modes[:3] == ["sperre"] * 3 and modes[3] == "normal" and heat[0] == 0.0
+    assert blocks and blocks[0]["zugesagt"]
+    # Sperre beginnt in 1 h: Vorheizen davor, Sperre bleibt
+    heat, modes, blocks = plan_heating(slots, prices, [5.0] * 96, [1.0] * 96, 21.2, None, p,
+                                       keep=[(t0 + _td(hours=1), t0 + _td(hours=2))])
+    assert modes[4:8] == ["sperre"] * 4 and "vorheizen" in modes[:4]
