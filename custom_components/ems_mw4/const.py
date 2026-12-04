@@ -277,6 +277,12 @@ MODBUS_BATTERY_SETPOINT = 1034
 
 CONF_SG_INPUT_1 = "switch.stiebel_eltron_isg_sg_ready_input_1"
 CONF_SG_INPUT_2 = "switch.stiebel_eltron_isg_sg_ready_input_2"
+CONF_SG_ACTIVE = "switch.stiebel_eltron_isg_sg_ready_active"
+# Sperre ohne SG Ready (am ISG aus seit 07.10.2026): Betriebsart Warmwasserbetrieb = Heizung aus,
+# Warmwasser läuft weiter. Roy 04.12.2026: darf das System nutzen.
+CONF_OPMODE = "select.stiebel_eltron_isg_operation_mode"
+OPMODE_BLOCK = "water_heating"
+OPMODE_DEFAULT = "program"
 CONF_GOE_FRC = "select.go_echarger_216292_frc"
 CONF_GOE_AMP = "number.go_echarger_216292_amp"
 CONF_GOE_PSM = "select.go_echarger_216292_psm"

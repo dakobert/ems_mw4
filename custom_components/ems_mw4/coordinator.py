@@ -59,7 +59,7 @@ from .const import (  # noqa: I001
 from .planner import build_plan
 from . import executor as ex
 from .const import (  # noqa: E402
-    CONF_DHW_TARGETS, HEAT_DATA_FROM, CONF_GOE_AMP, CONF_GOE_FRC, CONF_GOE_PSM, CONF_SG_INPUT_1, CONF_SG_INPUT_2, MODBUS_BATTERY_SETPOINT,
+    CONF_DHW_TARGETS, HEAT_DATA_FROM, CONF_GOE_AMP, CONF_GOE_FRC, CONF_GOE_PSM, CONF_SG_INPUT_1, CONF_SG_INPUT_2, CONF_SG_ACTIVE, CONF_OPMODE, OPMODE_BLOCK, OPMODE_DEFAULT, MODBUS_BATTERY_SETPOINT,
     MODBUS_HUB, MODBUS_SLAVE, PLAN_MAX_AGE_S, SWITCH_BATTERY, SWITCH_DHW, SWITCH_MASTER, SWITCH_WALLBOX,
     BLOCK_LOG_STORE_KEY, CONF_PERSON, NOTIFY_SERVICE, SWITCH_HEATING, SWITCH_HEAT_BLOCK, SWITCH_QUIET,
     SWITCH_PROACTIVE, SWITCH_CURVE, SWITCH_CAR_NOW, SWITCH_HEAT_PRICE, CONF_COMFORT_TEMP, CONF_HEAT_CURVE, CONF_SUMMER_MODE, COMFORT_WRITE_GAP_S, RESPONSE_FIT_GAP_S,
@@ -179,6 +179,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._block_store: Store[dict[str, Any]] = Store(hass, STORE_VERSION, BLOCK_LOG_STORE_KEY)
         self.block_log: list[dict[str, Any]] = []
         self._block_open: dict[str, Any] | None = None
+        self._opmode_restore: str | None = None  # Betriebsart vor einer Sperre (EMS hat umgestellt)
         self._trouble_since: datetime | None = None
         self._last_push: datetime | None = None
         self.car_soc_stale = False
@@ -234,6 +235,8 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         blocks = await self._block_store.async_load()
         if blocks and isinstance(blocks.get("log"), list):
             self.block_log = blocks["log"][-500:]
+        if blocks and isinstance(blocks.get("opmode_restore"), str):
+            self._opmode_restore = blocks["opmode_restore"]
         self.config_entry.async_on_unload(
             self.hass.bus.async_listen("mobile_app_notification_action", self.handle_notification_action)
         )
@@ -474,7 +477,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Messreihe und Kosten sofort schreiben (beim Entladen)."""
         await self._store.async_save(self._data_to_save())
         await self._cost_store.async_save(self._costs_to_save())
-        await self._block_store.async_save({"log": self.block_log})
+        await self._block_store.async_save(self._block_data())
         await self._accuracy_store.async_save(self.accuracy)
 
     # ---------- Kosten ----------
@@ -1240,6 +1243,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if state is not None and state.state in ("on", "off") and state.state != want:
                     await call("switch", f"turn_{want}", {"entity_id": entity_id}, blocking=True)
             written["sg_ready"] = target
+        written.update(await self._async_opmode(intent))
         # Warmwasser über die Sollwerte. Weicht ein Sollwert ab (Lernfunktion der Stiebel, Bedienteil,
         # Servicewelt), wird er im selben Lauf wieder gesetzt.
         if self.switches[SWITCH_DHW] and intent.get("dhw") is not None:
@@ -1284,7 +1288,9 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 {"entity_id": CONF_COMFORT_TEMP, "value": self._eff(self.params).heat_comfort_base_c}, blocking=True,
             )
             self._comfort_touched, self._comfort_written_at = False, None
-        self._track_block(target, intent)
+        sg_state = self.hass.states.get(CONF_SG_ACTIVE)
+        sg_on = sg_state is not None and sg_state.state == "on"
+        self._track_block((sg_on and target == 1) or written.get("betriebsart") == OPMODE_BLOCK, intent)
         await self._async_watch()
         await self._async_car_stale_push(dt_util.now())
         await self._async_frozen_push(dt_util.now())
@@ -1414,6 +1420,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_release(self) -> None:
         """Steuerung abgeben: Speicher fällt nach 60 s von selbst zurück, SG Ready normal, Wallbox neutral."""
         call = self.hass.services.async_call
+        await self._async_opmode_restore()
         for entity_id in (CONF_SG_INPUT_1, CONF_SG_INPUT_2):
             state = self.hass.states.get(entity_id)
             if state is not None and state.state == "on":
@@ -1464,11 +1471,52 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._quiet_seen = False
             self.config_entry.async_create_background_task(self.hass, self.async_replan(), "ems_mw4_ruhe_ende")
 
-    def _track_block(self, target: int | None, intent: dict[str, Any]) -> None:
+    def _block_data(self) -> dict[str, Any]:
+        return {"log": self.block_log, "opmode_restore": self._opmode_restore}
+
+    async def _async_opmode(self, intent: dict[str, Any]) -> dict[str, Any]:
+        """Sperre über die Betriebsart, solange SG Ready am ISG aus ist.
+
+        Sperre/Ruhe: Warmwasserbetrieb (Heizung aus, Warmwasser läuft). Danach zurück auf die
+        Betriebsart davor. Nur zurückstellen, was das EMS selbst umgestellt hat; der Merker übersteht
+        Neustarts (Sperrprotokoll-Speicher).
+        """
+        sg = self.hass.states.get(CONF_SG_ACTIVE)
+        state = self.hass.states.get(CONF_OPMODE)
+        if state is None or state.state not in (state.attributes.get("options") or []):
+            return {}
+        current = state.state
+        want = (self.switches[SWITCH_HEATING] and (sg is None or sg.state != "on")
+                and intent.get("heat") in ("sperre", "ruhe"))
+        call = self.hass.services.async_call
+        if want:
+            if current != OPMODE_BLOCK:
+                self._opmode_restore = current
+                await self._block_store.async_save(self._block_data())
+                await call("select", "select_option", {"entity_id": CONF_OPMODE, "option": OPMODE_BLOCK}, blocking=True)
+            elif self._opmode_restore is None:
+                return {}  # stand schon vorher so (Roy), nicht übernehmen
+            return {"betriebsart": OPMODE_BLOCK}
+        await self._async_opmode_restore()
+        return {}
+
+    async def _async_opmode_restore(self) -> None:
+        if self._opmode_restore is None:
+            return
+        state = self.hass.states.get(CONF_OPMODE)
+        if state is None or state.state in ("unknown", "unavailable"):
+            return  # später erneut versuchen
+        if state.state == OPMODE_BLOCK:
+            back = self._opmode_restore if self._opmode_restore != OPMODE_BLOCK else OPMODE_DEFAULT
+            await self.hass.services.async_call(
+                "select", "select_option", {"entity_id": CONF_OPMODE, "option": back}, blocking=True)
+        self._opmode_restore = None
+        await self._block_store.async_save(self._block_data())
+
+    def _track_block(self, blocked: bool, intent: dict[str, Any]) -> None:
         """Jede ausgeführte Sperre protokollieren: Dauer, Raumtemperatur, Außentemperatur."""
         now = dt_util.now()
         room = (self.data or {}).get(KEY_ROOM_TEMP)
-        blocked = target == 1
         if blocked and self._block_open is None:
             self._block_open = {
                 "start": now.isoformat(timespec="minutes"), "art": intent.get("heat"), "raum_start": room,
@@ -1491,7 +1539,7 @@ class EmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.block_log.append(entry)
                 del self.block_log[:-500]
                 self._block_open = None
-                self._block_store.async_delay_save(lambda: {"log": self.block_log}, 30)
+                self._block_store.async_delay_save(self._block_data, 30)
 
     async def _async_watch(self) -> None:
         """Bei aktiver Steuerung: Push, wenn steuerungswichtige Messwerte oder der Plan länger als 30 Minuten fehlen.

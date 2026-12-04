@@ -422,6 +422,7 @@ async def test_heating_switches_default_off_and_sg_writes(hass: HomeAssistant) -
         hass.states.async_set(e, "21.5")
     hass.states.async_set("switch.stiebel_eltron_isg_sg_ready_input_1", "off")
     hass.states.async_set("switch.stiebel_eltron_isg_sg_ready_input_2", "off")
+    hass.states.async_set("switch.stiebel_eltron_isg_sg_ready_active", "on")
     entry = await _setup(hass)
     c = entry.runtime_data
     await c.async_refresh()
@@ -448,6 +449,47 @@ async def test_heating_switches_default_off_and_sg_writes(hass: HomeAssistant) -
     await c.async_execute()
     assert [x.data["entity_id"] for x in off] == ["switch.stiebel_eltron_isg_sg_ready_input_2"]
     assert len(c.block_log) == 1 and c.block_log[0]["raum_start"] == 21.5 and "ende" in c.block_log[0]
+
+
+async def test_block_via_operation_mode(hass: HomeAssistant) -> None:
+    """SG Ready am ISG aus: Sperre über Betriebsart Warmwasserbetrieb, danach zurück (0.26.0)."""
+    _fill(hass)
+    hass.states.async_set("sensor.hostname_scb_4fa5bb_battery_soc", "50")
+    for e in DEFAULT_ROOM_SENSORS:
+        hass.states.async_set(e, "21.5")
+    opts = {"options": ["emergency", "ready", "program", "comfort", "eco", "water_heating"]}
+    hass.states.async_set("switch.stiebel_eltron_isg_sg_ready_active", "off")
+    hass.states.async_set("select.stiebel_eltron_isg_operation_mode", "program", opts)
+    entry = await _setup(hass)
+    c = entry.runtime_data
+    await c.async_refresh()
+    await c.async_refresh()
+    sel = async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "switch", "turn_off")
+    async_mock_service(hass, "modbus", "write_register")
+    await _replan(hass, entry)
+    c.plan["heat_mode"] = ["sperre"] * 192
+    c.plan["dhw_kw"] = [0.0] * 192
+    c.plan["car_kw"] = [0.0] * 192
+    c.switches["master"] = True
+    c.switches["auto_heating"] = True
+    await c.async_execute()
+    modes = [x.data["option"] for x in sel if x.data["entity_id"] == "select.stiebel_eltron_isg_operation_mode"]
+    assert modes == ["water_heating"] and c._opmode_restore == "program"
+    assert c.last_written["betriebsart"] == "water_heating" and c._block_open is not None
+    hass.states.async_set("select.stiebel_eltron_isg_operation_mode", "water_heating", opts)
+    await c.async_execute()  # läuft weiter, kein zweiter Schreibvorgang
+    assert len([x for x in sel if x.data["entity_id"] == "select.stiebel_eltron_isg_operation_mode"]) == 1
+    c.plan["heat_mode"] = ["normal"] * 192
+    await c.async_execute()
+    modes = [x.data["option"] for x in sel if x.data["entity_id"] == "select.stiebel_eltron_isg_operation_mode"]
+    assert modes == ["water_heating", "program"] and c._opmode_restore is None
+    assert len(c.block_log) == 1 and "ende" in c.block_log[0]
+    # Roy stellt selbst auf Warmwasserbetrieb: EMS stellt nicht zurück
+    hass.states.async_set("select.stiebel_eltron_isg_operation_mode", "water_heating", opts)
+    await c.async_execute()
+    assert len([x for x in sel if x.data["entity_id"] == "select.stiebel_eltron_isg_operation_mode"]) == 2
 
 
 async def test_quiet_slots(hass: HomeAssistant) -> None:
